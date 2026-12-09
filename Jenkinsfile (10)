@@ -1,0 +1,107 @@
+pipeline {
+  agent any
+
+  options {
+    timestamps()
+    disableConcurrentBuilds()
+    timeout(time: 80, unit: 'MINUTES')
+  }
+
+  environment {
+    S3_BUCKET = 'infoez-mobile-app'
+    APK_NAME  = 'InfoEz-App'
+    APK_DIR   = 'android/app/build/outputs/apk/release'
+    APK_PATH  = 'android/app/build/outputs/apk/release/app-release.apk'
+    ANDROID_HOME     = '/opt/android-sdk'
+    ANDROID_SDK_ROOT = '/opt/android-sdk'
+    JAVA_HOME = '/usr/lib/jvm/java-1.17.0-openjdk-amd64'
+    PATH      = "${JAVA_HOME}/bin:${env.PATH}"
+  }
+
+  stages {
+    stage('1. Checkout') {
+      steps {
+        git branch:'release/0.1.0', credentialsId:'github-credentials', url:'https://github.com/Infoez-kiaq/infoez-mobile-app.git'
+      }
+    }
+
+    stage('2. Load .env (Secret file)') {
+      steps {
+        withCredentials([file(credentialsId: 'infoez-mobile-app', variable: 'ENV_FILE')]) {
+          sh 'cp "$ENV_FILE" .env'
+        }
+        sh "sed 's/=.*/=***/' .env"
+      }
+    }
+
+    stage('3. npm install') {
+      steps {
+        sh 'npm install'
+      }
+    }
+
+    stage('4. Read Version') {
+      steps {
+        script {
+          env.APP_VERSION = sh(
+            script: '''node -p "require('./app.json').expo.version || require('./package.json').version"''',
+            returnStdout: true
+          ).trim()
+          env.APK_FILE = "${env.APK_NAME}-v${env.APP_VERSION}-${env.BUILD_NUMBER}.apk"
+          echo "App version: ${env.APP_VERSION}"
+          echo "APK file: ${env.APK_FILE}"
+        }
+      }
+    }
+
+    stage('5. prebuild') {
+      steps {
+        sh 'npx expo prebuild'
+      }
+    }
+
+    stage('6. Build APK') {
+      steps {
+        sh '''
+          cd android &&
+          chmod +x gradlew &&
+          ./gradlew assembleRelease -PreactNativeArchitectures=arm64-v8a
+        '''
+        // Rename so the workspace, Jenkins artifacts and S3 all use the same name
+        sh 'mv "$APK_PATH" "$APK_DIR/$APK_FILE"'
+      }
+    }
+
+    stage('7. Upload APK to S3') {
+      steps {
+        withCredentials([
+          aws(credentialsId: 'aws-cred',
+              accessKeyVariable: 'AWS_ACCESS_KEY_ID',
+              secretKeyVariable: 'AWS_SECRET_ACCESS_KEY')
+        ]) {
+          sh 'aws s3 cp "$APK_DIR/$APK_FILE" "s3://$S3_BUCKET/releases/$APK_FILE"'
+        }
+      }
+    }
+  }
+
+  post {
+    success {
+      echo "Build #${env.BUILD_NUMBER} succeeded."
+      echo "APK: s3://${env.S3_BUCKET}/releases/${env.APK_FILE}"
+    }
+    failure {
+      echo "Build #${env.BUILD_NUMBER} FAILED. Check the stage above that turned red."
+      echo 'Common causes: Gradle OOM kill (check free -h), missing secret file or AWS credential ID, or Java/SDK path.'
+    }
+    unstable {
+      echo "Build #${env.BUILD_NUMBER} is unstable."
+    }
+    always {
+      sh 'rm -f .env'
+      sh 'cd android && ./gradlew --stop || true'
+      archiveArtifacts artifacts: 'android/app/build/outputs/apk/release/*.apk',
+                       allowEmptyArchive: true, fingerprint: true
+    }
+  }
+}
