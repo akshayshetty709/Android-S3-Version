@@ -1,0 +1,4 @@
+cd ~/Downloads
+sudo tar -xzf code-stable-x64-1796404558.tar.gz -C /opt
+sudo ln -sf /opt/VSCode-linux-x64/bin/code /usr/local/bin/code
+code --version
