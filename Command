@@ -19,3 +19,14 @@ rm -rf .terraform
 terraform init -reconfigure
 terraform destroy -var-file=environments/dev/terraform.tfvars
 
+aws s3api list-object-versions \
+  --bucket my-terraform-project-tfstate-dev \
+  --region us-east-1
+
+aws s3api delete-object \
+  --bucket my-terraform-project-tfstate-dev \
+  --key "<exact-key-from-output>" \
+  --version-id "<delete-marker-version-id>" \
+  --region us-east-1
+
+terraform state push /path/to/terraform.tfstate.backup
