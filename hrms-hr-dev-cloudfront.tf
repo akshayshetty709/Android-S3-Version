@@ -1,0 +1,177 @@
+terraform {
+  required_providers {
+    aws = {
+      source  = "hashicorp/aws"
+      version = "~> 6.0"
+    }
+  }
+}
+
+# Configure the AWS Provider
+provider "aws" {
+  region = "ap-south-1"
+}
+
+
+variable "backend_origin_domain" {
+  description = "EC2 backend public DNS (backend_public_dns output of the EC2 stack)"
+  type        = string
+  default     = "ec2-13-206-5-92.ap-south-1.compute.amazonaws.com"
+}
+
+variable "backend_port" {
+  type    = number
+  default = 3000
+}
+
+# Existing bucket (created outside Terraform) - looked up, not managed
+data "aws_s3_bucket" "b" {
+  bucket = "hrms-dev-hr-frontend"
+}
+
+# OAC is disabled, so CloudFront reaches S3 as an anonymous client.
+# The bucket must therefore allow public reads.
+resource "aws_s3_bucket_public_access_block" "b" {
+  bucket = data.aws_s3_bucket.b.id
+
+  block_public_acls       = true
+  ignore_public_acls      = true
+  block_public_policy     = false
+  restrict_public_buckets = false
+}
+
+data "aws_iam_policy_document" "origin_bucket_policy" {
+  statement {
+    sid    = "AllowPublicRead"
+    effect = "Allow"
+
+    principals {
+      type        = "*"
+      identifiers = ["*"]
+    }
+
+    actions = [
+      "s3:GetObject",
+    ]
+
+    resources = [
+      "${data.aws_s3_bucket.b.arn}/*",
+    ]
+  }
+}
+
+resource "aws_s3_bucket_policy" "b" {
+  bucket = data.aws_s3_bucket.b.bucket
+  policy = data.aws_iam_policy_document.origin_bucket_policy.json
+
+  depends_on = [aws_s3_bucket_public_access_block.b]
+}
+
+locals {
+  s3_origin_id  = "myS3Origin"
+  my_domain     = "mydomain.com"
+  api_origin_id = var.backend_origin_domain
+}
+
+
+resource "aws_cloudfront_distribution" "s3_distribution" {
+  # S3 origin - no Origin Access Control
+  origin {
+    domain_name = data.aws_s3_bucket.b.bucket_regional_domain_name
+    origin_id   = local.s3_origin_id
+  }
+
+  origin {
+    domain_name = var.backend_origin_domain
+    origin_id   = local.api_origin_id
+
+    custom_origin_config {
+      http_port              = var.backend_port
+      https_port             = 443
+      origin_protocol_policy = "http-only"
+      origin_ssl_protocols   = ["SSLv3", "TLSv1", "TLSv1.1", "TLSv1.2"]
+    }
+  }
+
+  enabled             = true
+  is_ipv6_enabled     = true
+  comment             = "HRMS-DEV-HR"
+  default_root_object = "index.html"
+
+
+  default_cache_behavior {
+    allowed_methods  = ["DELETE", "GET", "HEAD", "OPTIONS", "PATCH", "POST", "PUT"]
+    cached_methods   = ["GET", "HEAD"]
+    target_origin_id = local.s3_origin_id
+
+    forwarded_values {
+      query_string = false
+
+      cookies {
+        forward = "none"
+      }
+    }
+
+    viewer_protocol_policy = "allow-all"
+    min_ttl                = 0
+    default_ttl            = 3600
+    max_ttl                = 86400
+  }
+
+  # SPA fallback: S3 returns 403 for missing keys
+  custom_error_response {
+    error_code            = 403
+    response_code         = 200
+    response_page_path    = "/index.html"
+    error_caching_min_ttl = 10
+  }
+
+  custom_error_response {
+    error_code            = 404
+    response_code         = 200
+    response_page_path    = "/index.html"
+    error_caching_min_ttl = 10
+  }
+
+  # API traffic goes to the EC2 backend
+  ordered_cache_behavior {
+    path_pattern             = "/api/*"
+    target_origin_id         = local.api_origin_id
+    allowed_methods          = ["DELETE", "GET", "HEAD", "OPTIONS", "PATCH", "POST", "PUT"]
+    cached_methods           = ["GET", "HEAD"]
+    viewer_protocol_policy   = "allow-all"
+    compress                 = true
+    cache_policy_id          = "4135ea2d-6df8-44a3-9df3-4b5a84be39ad" # Managed-CachingDisabled
+    origin_request_policy_id = "216adef6-5c7f-47e4-b989-5492eafa07d3" # Managed-AllViewerExceptHostHeader
+  }
+
+  price_class = "PriceClass_200"
+
+  restrictions {
+    geo_restriction {
+      restriction_type = "none"
+      locations        = []
+    }
+  }
+
+  tags = {
+    Name        = "hrms-dev-hr-cloudfront"
+    Environment = "production"
+  }
+
+  viewer_certificate {
+    cloudfront_default_certificate = true
+  }
+}
+
+output "cloudfront_domain_name" {
+  value = aws_cloudfront_distribution.s3_distribution.domain_name
+}
+
+output "cloudfront_distribution_id" {
+  value = aws_cloudfront_distribution.s3_distribution.id
+}
+
+output "s3_bucket_name" {
+  value = data.aws_s3_bucket.b.bucket
+}
